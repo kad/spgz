@@ -787,6 +787,70 @@ func TestIsBlockZero(t *testing.T) {
 		t.Fatal("empty block is not zero")
 	}
 }
+// failingSparseFile fails a single operation, as a disk that was briefly full does.
+type failingSparseFile struct {
+	memSparseFile
+	failWrite, failPunch bool
+	skipWrites           int
+}
+
+var errInjected = errors.New("injected failure")
+
+func (f *failingSparseFile) WriteAt(p []byte, off int64) (int, error) {
+	if f.failWrite {
+		if f.skipWrites == 0 {
+			f.failWrite = false
+			return 0, errInjected
+		}
+		f.skipWrites--
+	}
+	return f.memSparseFile.WriteAt(p, off)
+}
+
+func (f *failingSparseFile) PunchHole(offset, size int64) error {
+	if f.failPunch {
+		f.failPunch = false
+		return errInjected
+	}
+	return f.memSparseFile.PunchHole(offset, size)
+}
+
+// Retrying after a failed flush of the write queue must not lose any blocks.
+func TestRetryFailedFlush(t *testing.T) {
+	for name, arm := range map[string]func(f *failingSparseFile){
+		"write":      func(f *failingSparseFile) { f.failWrite, f.skipWrites = true, 2 }, // two blocks get stored
+		"punch hole": func(f *failingSparseFile) { f.failPunch = true },
+	} {
+		arm := arm
+		t.Run(name, func(t *testing.T) {
+			f := &failingSparseFile{}
+			sf, err := NewFromSparseFileSize(f, os.O_RDWR|os.O_CREATE, 3*4096)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data := make([]byte, 4*sf.BlockSize())
+			rand.New(rand.NewSource(1)).Read(data)
+			if _, err = sf.WriteAt(data, 0); err != nil {
+				t.Fatal(err)
+			}
+			arm(f)
+			if err = sf.Sync(); err != errInjected {
+				t.Fatalf("first Sync: %v", err)
+			}
+			if err = sf.Sync(); err != nil {
+				t.Fatal(err)
+			}
+			got := make([]byte, len(data))
+			if _, err = sf.ReadAt(got, 0); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, data) {
+				t.Fatal("data was lost")
+			}
+		})
+	}
+}
+
 
 // Utilities
 

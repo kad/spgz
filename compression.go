@@ -492,6 +492,13 @@ func (f *SpgzFile) flushWriteQueue() error {
 			if err != nil {
 				return err
 			}
+			// The whole range is punched below, so after a failed attempt every block
+			// must be written again, including those already stored.
+			b.dirty = true
+			if b.ch != nil {
+				<-b.ch // left by a failed attempt, still writing into rawBlock
+				b.ch = nil
+			}
 			err = b.prepareStore()
 			if err != nil {
 				return err
